@@ -57,7 +57,7 @@ pub(super) struct CallContext<'a> {
     timeout: Duration,
     read_timeout: Duration,
     max_retries: u32,
-    /// When the total timeout elapses.
+    /// When the earlier whole-call deadline elapses.
     expires_at: Option<Instant>,
     pub(super) max_response_bytes: usize,
     pub(super) is_streamed: bool,
@@ -83,7 +83,7 @@ impl CallContext<'_> {
         }
     }
 
-    /// Records the response whose body is being read, if there is a total timeout.
+    /// Records the response whose body is being read, if there is a whole-call deadline.
     pub(super) fn set_partial_response(
         &mut self,
         response: impl FnOnce() -> Option<PartialResponse>,
@@ -131,12 +131,12 @@ impl Client {
         if let Some(error) = parts.error.take() {
             return Err(error);
         }
-        let observer = self.observe(&parts)?;
         let mut end_to_end = parts
             .options
             .end_to_end_timeout
             .filter(is_finite)
             .map(|limit| Box::new(EndToEndDeadline::new(&self.inner.sleep, limit)));
+        let observer = self.observe(&parts)?;
         let Success {
             mut head,
             mut body,
@@ -144,7 +144,7 @@ impl Client {
             retries_taken,
         } = {
             let attempts =
-                pin!(self.run_with_total_timeout(&mut parts, &observer, end_to_end.as_deref_mut()));
+                pin!(self.run_with_timeouts(&mut parts, &observer, end_to_end.as_deref_mut()));
             let mut result = observer.span.in_scope(attempts).await;
             // A middleware may have built the error.
             if let Err(error) = &mut result
@@ -182,44 +182,46 @@ impl Client {
         })
     }
 
-    async fn run_with_total_timeout(
+    async fn run_with_timeouts(
         &self,
         parts: &mut RequestParts,
         observer: &Observer,
         end_to_end: Option<&mut EndToEndDeadline>,
     ) -> Result<Success, CallError> {
         let total_timeout = parts.options.total_timeout.filter(is_finite);
-        let end_to_end_timeout = parts.options.end_to_end_timeout.filter(is_finite);
-        let timeout = total_timeout.into_iter().chain(end_to_end_timeout).min();
+        let end_to_end_at = end_to_end
+            .as_ref()
+            .and_then(|deadline| deadline.expires_at());
         let body = parts.take_body().map(PreparedBody::new).transpose()?;
         let may_retry =
             !parts.non_idempotent && body.as_ref().is_none_or(PreparedBody::is_replayable);
         let mut partial = None;
-        let Some(limit) = timeout else {
-            return self
-                .run_attempts(parts, body, None, &mut partial, observer)
-                .await;
-        };
         let result = {
-            let attempts = pin!(self.run_attempts(parts, body, timeout, &mut partial, observer));
-            match end_to_end {
-                Some(deadline) if end_to_end_timeout == Some(limit) => {
-                    deadline.race(attempts).await
+            let attempts =
+                pin!(self.run_attempts(parts, body, end_to_end_at, &mut partial, observer));
+            let total_error = |limit| CallError::total_timeout(&self.host(), limit);
+            let end_error = |limit| CallError::end_to_end_timeout(&self.host(), limit);
+            match (end_to_end, total_timeout) {
+                (Some(deadline), Some(total)) if total < deadline.limit() => {
+                    let end = deadline.limit();
+                    deadline
+                        .race(with_deadline(attempts, &self.inner.sleep, total))
+                        .await
+                        .map_err(|_| end_error(end))
+                        .and_then(|result| result.map_err(|_| total_error(total)))
                 }
-                Some(deadline) => deadline
-                    .race(with_deadline(attempts, &self.inner.sleep, limit))
+                (Some(deadline), _) => {
+                    let end = deadline.limit();
+                    deadline.race(attempts).await.map_err(|_| end_error(end))
+                }
+                (None, Some(total)) => with_deadline(attempts, &self.inner.sleep, total)
                     .await
-                    .flatten(),
-                None => with_deadline(attempts, &self.inner.sleep, limit).await,
+                    .map_err(|_| total_error(total)),
+                (None, None) => return attempts.await,
             }
         };
-        result.unwrap_or_else(|DeadlinePassed| {
-            let timeout = if end_to_end_timeout == Some(limit) {
-                CallError::end_to_end_timeout(&self.host(), limit)
-            } else {
-                CallError::total_timeout(&self.host(), limit)
-            }
-            .retryable_if(may_retry);
+        result.unwrap_or_else(|timeout| {
+            let timeout = timeout.retryable_if(may_retry);
             Err(match partial {
                 Some(PartialResponse::Success(headers)) => body_error_context(&headers)(timeout),
                 Some(PartialResponse::ErrorStatus(error)) => error,
@@ -232,7 +234,7 @@ impl Client {
         &self,
         parts: &mut RequestParts,
         mut body: Option<PreparedBody>,
-        total_timeout: Option<Duration>,
+        end_to_end_at: Option<Instant>,
         partial_response: &mut Option<PartialResponse>,
         observer: &Observer,
     ) -> Result<Success, CallError> {
@@ -246,7 +248,13 @@ impl Client {
             timeout,
             read_timeout: read_timeout(parts),
             max_retries: options.max_retries.unwrap_or(Self::DEFAULT_MAX_RETRIES),
-            expires_at: total_timeout.and_then(|limit| Instant::now().checked_add(limit)),
+            expires_at: options
+                .total_timeout
+                .filter(is_finite)
+                .and_then(|limit| Instant::now().checked_add(limit))
+                .into_iter()
+                .chain(end_to_end_at)
+                .min(),
             max_response_bytes: self.inner.config.max_response_bytes.unwrap_or(usize::MAX),
             is_streamed: parts.streaming.is_some(),
             is_replayable: body.as_ref().is_none_or(PreparedBody::is_replayable),

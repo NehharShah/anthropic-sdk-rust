@@ -140,16 +140,14 @@ async fn end_to_end_timeout_keeps_the_accumulated_message_despite_heartbeats() {
         .unwrap();
     for beta in [false, true] {
         let messages = futures_util::stream::iter([frames(&hello()[..3])])
-            .chain(futures_util::stream::repeat(frame(
-                &json!({"type": "ping"}),
-            )))
+            .chain(futures_util::stream::repeat(frame(&json!({"type": "ping"}))).take(10))
             .then(|data| async move {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 Ok::<_, std::io::Error>(data)
             });
         mock.push_response(event_stream(Body::from_stream(messages)));
-        let limit = Duration::from_millis(20);
-        let read = Duration::from_millis(10);
+        let limit = Duration::from_secs(20);
+        let read = Duration::from_secs(10);
         let error = if beta {
             let mut stream = client
                 .beta()

@@ -233,29 +233,26 @@ impl Lines {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Bytes, CallError>>> {
         loop {
-            if let Some(error) = bytes.end_to_end_error(cx) {
-                *self = Self {
-                    has_ended: true,
-                    ..Self::default()
-                };
-                return Poll::Ready(Some(Err(error)));
-            }
-            let line = self.next(bytes.is_terminated());
-            let length = line.as_ref().map_or(self.buffer.len(), Bytes::len);
-            let is_too_large = length > bytes.max_event_bytes;
-            if !is_too_large && !self.is_cut && (line.is_some() || bytes.is_terminated()) {
-                self.has_ended = line.is_none();
-                return Poll::Ready(line.map(Ok));
-            }
-            let chunk = if is_too_large {
-                Some(Err(too_large(bytes)))
-            } else if self.is_cut {
-                let reason = "the body ended in the middle of a line";
-                Some(Err(bytes.body_error(|host| {
-                    CallError::from_body(host, reason.into())
-                })))
+            let chunk = if let Some(error) = bytes.end_to_end_error(cx) {
+                Some(Err(error))
             } else {
-                ready!(bytes.poll_chunk(cx))
+                let line = self.next(bytes.is_terminated());
+                let length = line.as_ref().map_or(self.buffer.len(), Bytes::len);
+                let is_too_large = length > bytes.max_event_bytes;
+                if !is_too_large && !self.is_cut && (line.is_some() || bytes.is_terminated()) {
+                    self.has_ended = line.is_none();
+                    return Poll::Ready(line.map(Ok));
+                }
+                if is_too_large {
+                    Some(Err(too_large(bytes)))
+                } else if self.is_cut {
+                    let reason = "the body ended in the middle of a line";
+                    Some(Err(bytes.body_error(|host| {
+                        CallError::from_body(host, reason.into())
+                    })))
+                } else {
+                    ready!(bytes.poll_chunk(cx))
+                }
             };
             match chunk {
                 Some(Ok(chunk)) => self.buffer.extend_from_slice(&chunk),

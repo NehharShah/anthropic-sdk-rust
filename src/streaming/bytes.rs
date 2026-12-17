@@ -1,7 +1,7 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The chunks of a body, under the read timeout. The other streams read from these.
+//! The chunks of a response body. The other streams read from these.
 
 use std::{
     fmt,
@@ -61,7 +61,8 @@ impl ByteStream {
     /// # Errors
     ///
     /// Returns [`BodyError::Connection`] if the connection is lost, and [`BodyError::Timeout`] if no data
-    /// arrives within the [read timeout](crate::Call::read_timeout). If the body was created
+    /// arrives within the [read timeout](crate::Call::read_timeout) or the
+    /// [end-to-end timeout](crate::Call::end_to_end_timeout) elapses. If the body was created
     /// with [`Body::from_stream`] and that stream yields a [`BodyError`], that error is returned.
     pub async fn try_next(&mut self) -> Result<Option<Bytes>, BodyError> {
         futures_util::TryStreamExt::try_next(self).await
@@ -241,7 +242,7 @@ impl ByteStream {
 
     /// Checks the deadline before a wrapper yields data it already buffered.
     pub(super) fn end_to_end_error(&mut self, cx: &mut Context<'_>) -> Option<CallError> {
-        let Poll::Ready(limit) = self.chunks.end_to_end.as_mut()?.poll(cx) else {
+        let Poll::Ready(limit) = self.chunks.end_to_end.as_mut()?.poll_expired(cx) else {
             return None;
         };
         let error = self.body_error(|host| CallError::end_to_end_timeout(host, limit));
@@ -370,7 +371,10 @@ impl BodyChunks {
         }
     }
 
-    pub(crate) fn set_end_to_end_deadline(&mut self, deadline: Option<Box<EndToEndDeadline>>) {
+    pub(crate) fn set_end_to_end_deadline(&mut self, mut deadline: Option<Box<EndToEndDeadline>>) {
+        if let Some(deadline) = &mut deadline {
+            deadline.response_arrived();
+        }
         self.end_to_end = deadline;
     }
 
@@ -404,11 +408,22 @@ impl Stream for BodyChunks {
                 return Poll::Ready(None);
             };
             if let Some(deadline) = end_to_end
-                && let Poll::Ready(limit) = deadline.poll(cx)
+                && let Poll::Ready(limit) = deadline.poll_expired(cx)
             {
                 break Some(Err(ChunkError::EndToEndTimeout(limit)));
             }
-            match http_body::Body::poll_frame(Pin::new(open), cx) {
+            let frame = http_body::Body::poll_frame(Pin::new(open), cx);
+            if let Some(deadline) = end_to_end {
+                let expired = if frame.is_pending() {
+                    deadline.poll_wait(cx)
+                } else {
+                    deadline.poll_expired(cx)
+                };
+                if let Poll::Ready(limit) = expired {
+                    break Some(Err(ChunkError::EndToEndTimeout(limit)));
+                }
+            }
+            match frame {
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Some(timeout) = timeout {
                         timeout.reset();

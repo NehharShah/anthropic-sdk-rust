@@ -76,29 +76,65 @@ impl Deadline {
     }
 }
 
-/// A deadline whose single timer is carried from the request to its response body.
-/// Unlike the per-attempt and read timeouts, it never gives extra time to an unpolled future.
+/// An absolute deadline shared by the request and its response body.
 pub(crate) struct EndToEndDeadline {
+    sleep: SharedAsyncSleep,
     started: Instant,
     limit: Duration,
-    timer: SyncFuture<BoxFuture<'static, ()>>,
+    timer: Option<SyncFuture<BoxFuture<'static, ()>>>,
 }
 
 impl EndToEndDeadline {
     pub(crate) fn new(sleep: &SharedAsyncSleep, limit: Duration) -> Self {
-        let sleep = sleep.clone();
         Self {
+            sleep: sleep.clone(),
             started: Instant::now(),
             limit,
-            timer: SyncFuture::new(Box::pin(async move { sleep.sleep(limit).await })),
+            timer: None,
         }
     }
 
-    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
-        if self.started.elapsed() >= self.limit {
+    pub(crate) fn expires_at(&self) -> Option<Instant> {
+        self.started.checked_add(self.limit)
+    }
+
+    pub(crate) fn limit(&self) -> Duration {
+        self.limit
+    }
+
+    /// A response body may be consumed on a different runtime from the request.
+    pub(crate) fn response_arrived(&mut self) {
+        self.timer = None;
+    }
+
+    fn remaining(&self) -> Duration {
+        self.limit.saturating_sub(self.started.elapsed())
+    }
+
+    /// Checks the deadline without arming a new timer.
+    pub(crate) fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
+        if self.remaining().is_zero()
+            || self
+                .timer
+                .as_mut()
+                .is_some_and(|timer| Pin::new(timer).poll(cx).is_ready())
+        {
             return Poll::Ready(self.limit);
         }
-        Pin::new(&mut self.timer).poll(cx).map(|()| self.limit)
+        Poll::Pending
+    }
+
+    /// Registers a wakeup when the work has to wait.
+    pub(crate) fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
+        let remaining = self.remaining();
+        if remaining.is_zero() {
+            return Poll::Ready(self.limit);
+        }
+        let timer = self.timer.get_or_insert_with(|| {
+            let sleep = self.sleep.clone();
+            SyncFuture::new(Box::pin(async move { sleep.sleep(remaining).await }))
+        });
+        Pin::new(timer).poll(cx).map(|()| self.limit)
     }
 
     pub(crate) async fn race<T>(
@@ -107,10 +143,14 @@ impl EndToEndDeadline {
     ) -> Result<T, DeadlinePassed> {
         let mut work = std::pin::pin!(work);
         std::future::poll_fn(|cx| {
-            if self.poll(cx).is_ready() {
+            if self.poll_expired(cx).is_ready() {
                 return Poll::Ready(Err(DeadlinePassed));
             }
-            work.as_mut().poll(cx).map(Ok)
+            match work.as_mut().poll(cx) {
+                Poll::Ready(value) if self.poll_expired(cx).is_pending() => Poll::Ready(Ok(value)),
+                Poll::Ready(_) => Poll::Ready(Err(DeadlinePassed)),
+                Poll::Pending => self.poll_wait(cx).map(|_| Err(DeadlinePassed)),
+            }
         })
         .await
     }

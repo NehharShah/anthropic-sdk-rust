@@ -101,6 +101,28 @@ async fn a_retry_that_total_timeout_leaves_no_time_for_is_not_waited_for() {
     );
 }
 
+#[tokio::test]
+async fn a_retry_that_end_to_end_timeout_leaves_no_time_for_is_not_waited_for() {
+    for (limit, attempts) in [(30, 1), (90, 2)] {
+        let (client, mock, sleep) = mocked(builder());
+        mock.push_response(response(429, &[("retry-after", "60")], "{}"))
+            .push_json(200, "1");
+        let result = client
+            .get::<u32>("/x")
+            .end_to_end_timeout(Duration::from_secs(limit))
+            .await;
+        assert_eq!(mock.requests().len(), attempts);
+        assert_eq!(sleep.sleeps().len(), attempts - 1);
+        if attempts == 2 {
+            assert_eq!(result.unwrap(), 1);
+        } else {
+            assert!(
+                matches!(result, Err(CallError::Api(api)) if api.kind() == ApiErrorKind::RateLimit)
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn total_timeout_keeps_a_status_whose_body_is_late() {
     let (client, mock) = on_the_clock(builder());
@@ -158,7 +180,7 @@ async fn an_end_to_end_timeout_covers_the_wait_for_headers() {
     mock.push_stall();
     let error = client
         .get::<()>("/x")
-        .end_to_end_timeout(Duration::from_millis(20))
+        .end_to_end_timeout(Duration::from_secs(20))
         .await
         .expect_err("out of time");
     assert!(error.is_timeout(), "{error:?}");
@@ -178,6 +200,7 @@ async fn a_zero_end_to_end_timeout_does_not_send_a_request() {
     assert!(mock.requests().is_empty());
 }
 
+#[cfg(feature = "rt-tokio")]
 #[tokio::test(start_paused = true)]
 async fn an_end_to_end_timeout_includes_retries_and_continuously_arriving_chunks() {
     let (client, mock) = on_the_clock(builder());
@@ -213,6 +236,7 @@ async fn an_end_to_end_timeout_includes_retries_and_continuously_arriving_chunks
     assert_eq!(mock.requests().len(), 2);
 }
 
+#[cfg(feature = "rt-tokio")]
 #[tokio::test(start_paused = true)]
 async fn an_end_to_end_timeout_keeps_running_on_a_raw_response_that_is_not_polled() {
     let (client, mock) = on_the_clock(builder());
@@ -231,17 +255,14 @@ async fn an_end_to_end_timeout_keeps_running_on_a_raw_response_that_is_not_polle
 
 #[tokio::test(start_paused = true)]
 async fn shorter_total_and_read_timeouts_still_apply() {
-    let (client, mock) = on_the_clock(builder().end_to_end_timeout(Duration::from_secs(1)));
+    let (client, mock) = on_the_clock(builder().end_to_end_timeout(Duration::from_secs(100)));
     mock.push_stall();
     let error = client
         .get::<()>("/x")
-        .total_timeout(Duration::from_millis(10))
+        .total_timeout(Duration::from_secs(10))
         .await
         .expect_err("out of time");
-    assert!(
-        error.to_string().ends_with("after 10ms in total"),
-        "{error}"
-    );
+    assert!(error.to_string().ends_with("after 10s in total"), "{error}");
     mock.push_response(response(
         200,
         &[],
@@ -249,7 +270,7 @@ async fn shorter_total_and_read_timeouts_still_apply() {
     ));
     let download: ByteStream = client
         .get("/x")
-        .read_timeout(Duration::from_millis(10))
+        .read_timeout(Duration::from_secs(10))
         .await
         .unwrap();
     let error = download.bytes().await.expect_err("no data");
@@ -259,13 +280,13 @@ async fn shorter_total_and_read_timeouts_still_apply() {
 #[tokio::test(start_paused = true)]
 async fn the_end_to_end_timeout_does_not_stop_with_a_shorter_total_timeout() {
     let (client, mock) = on_the_clock(builder());
-    let late = stream::once(tokio::time::sleep(Duration::from_millis(60)))
+    let late = stream::once(tokio::time::sleep(Duration::from_secs(60)))
         .map(|()| Ok::<_, std::io::Error>("late"));
     mock.push_response(response(200, &[], Body::from_stream(late)));
     let download: ByteStream = client
         .get("/x")
-        .total_timeout(Duration::from_millis(10))
-        .end_to_end_timeout(Duration::from_millis(20))
+        .total_timeout(Duration::from_secs(10))
+        .end_to_end_timeout(Duration::from_secs(20))
         .await
         .unwrap();
     let error = download.bytes().await.expect_err("out of time");
@@ -274,9 +295,9 @@ async fn the_end_to_end_timeout_does_not_stop_with_a_shorter_total_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn an_end_to_end_timeout_can_be_overridden_or_disabled() {
-    let (client, mock) = on_the_clock(builder().end_to_end_timeout(Duration::from_millis(5)));
-    for limit in [None, Some(Duration::MAX), Some(Duration::from_millis(50))] {
-        let late = stream::once(tokio::time::sleep(Duration::from_millis(25)))
+    let (client, mock) = on_the_clock(builder().end_to_end_timeout(Duration::from_secs(5)));
+    for limit in [None, Some(Duration::MAX), Some(Duration::from_secs(50))] {
+        let late = stream::once(tokio::time::sleep(Duration::from_secs(25)))
             .map(|()| Ok::<_, std::io::Error>("late"));
         mock.push_response(response(200, &[], Body::from_stream(late)));
         let options = RequestOptions::new().end_to_end_timeout(limit);
@@ -285,6 +306,7 @@ async fn an_end_to_end_timeout_can_be_overridden_or_disabled() {
     }
 }
 
+#[cfg(feature = "rt-tokio")]
 #[tokio::test(start_paused = true)]
 async fn an_end_to_end_timeout_limits_buffered_events_and_lines() {
     let (client, mock) = on_the_clock(builder().end_to_end_timeout(Duration::from_millis(10)));
@@ -325,6 +347,154 @@ async fn an_end_to_end_timeout_also_limits_buffered_async_reader_bytes() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let error = reader.read_u8().await.expect_err("out of time");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn an_end_to_end_timeout_with_an_instant_timer_allows_ready_work() {
+    let (client, mock, sleep) = mocked(builder());
+    let limit = Duration::from_secs(120);
+    mock.push_json(200, "1");
+    assert_eq!(
+        client
+            .get::<u32>("/x")
+            .end_to_end_timeout(limit)
+            .await
+            .unwrap(),
+        1
+    );
+    mock.push_response(response(200, &[], "ready"));
+    let body: ByteStream = client.get("/x").end_to_end_timeout(limit).await.unwrap();
+    assert_eq!(body.text().await.unwrap(), "ready");
+    assert!(sleep.sleeps().is_empty());
+
+    mock.push_stall();
+    let error = client
+        .get::<u32>("/x")
+        .timeout(None)
+        .end_to_end_timeout(limit)
+        .await
+        .unwrap_err();
+    assert!(error.is_timeout());
+    assert!(error.to_string().contains("end_to_end_timeout"), "{error}");
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[cfg(feature = "rt-tokio")]
+#[tokio::test(start_paused = true)]
+async fn the_timeout_error_identifies_the_deadline_that_expired() {
+    let (client, mock) = on_the_clock(builder());
+    for end_to_end in [false, true] {
+        mock.push_handler(|_, _| async {
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            Ok(response(200, &[], "1"))
+        });
+        let mut call = client
+            .get::<u32>("/x")
+            .total_timeout(Duration::from_millis(10))
+            .end_to_end_timeout(end_to_end.then_some(Duration::from_millis(20)))
+            .send();
+        assert!((&mut call).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let result = call.await;
+        if end_to_end {
+            let error = result.expect_err("the end-to-end deadline elapsed");
+            assert!(error.is_timeout());
+            assert!(
+                error.to_string().contains("20ms (end_to_end_timeout)"),
+                "{error}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_stream_can_start_reading_after_the_request_runtime_shuts_down() {
+    let (client, mock) = on_the_clock(builder());
+    mock.push_handler(|_, _| async {
+        tokio::task::yield_now().await;
+        Ok(response(200, &[], "ready"))
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let body: ByteStream = runtime.block_on(async {
+        client
+            .get("/x")
+            .end_to_end_timeout(Duration::from_secs(60))
+            .await
+            .unwrap()
+    });
+    drop(runtime);
+    let reader = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    assert_eq!(reader.block_on(body.text()).unwrap(), "ready");
+}
+
+#[test]
+fn a_stream_does_not_need_the_requests_runtime_to_wake_its_deadline() {
+    let (client, mock) = on_the_clock(builder());
+    mock.push_handler(|_, _| async {
+        tokio::task::yield_now().await;
+        Ok(response(
+            200,
+            &[],
+            Body::from_stream(stream::pending::<Result<&str, std::io::Error>>()),
+        ))
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut body: ByteStream = runtime.block_on(async {
+        client
+            .get("/x")
+            .end_to_end_timeout(Duration::from_millis(200))
+            .read_timeout(None)
+            .await
+            .unwrap()
+    });
+    let reader = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    reader.block_on(async {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep(Duration::from_secs(3)) => panic!("the deadline did not wake the reader"),
+            result = body.try_next() => {
+                let error = result.expect_err("out of time");
+                assert!(matches!(error, BodyError::Timeout(_)));
+                assert!(error.to_string().contains("end_to_end_timeout"), "{error}");
+            }
+        }
+    });
+    drop(runtime);
+}
+
+#[tokio::test]
+async fn an_end_to_end_timeout_does_not_return_a_chunk_after_a_slow_poll() {
+    let (client, mock) = on_the_clock(builder());
+    mock.push_response(response(
+        200,
+        &[],
+        Body::from_stream(stream::once(async {
+            std::thread::sleep(Duration::from_millis(1100));
+            Ok::<_, std::io::Error>("late")
+        })),
+    ));
+    let mut body: ByteStream = client
+        .get("/x")
+        .end_to_end_timeout(Duration::from_secs(1))
+        .await
+        .unwrap();
+    let error = body.try_next().await.expect_err("out of time");
+    assert!(matches!(error, BodyError::Timeout(_)));
+    assert!(body.try_next().await.unwrap().is_none());
 }
 
 #[tokio::test]

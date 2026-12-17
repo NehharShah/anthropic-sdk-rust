@@ -92,6 +92,33 @@ async fn only_a_timeout_allows_a_long_request_without_streaming() {
 }
 
 #[tokio::test]
+async fn an_end_to_end_timeout_allows_long_messages_only_within_the_default_timeout() {
+    let (client, mock) = client();
+    let stable = || client.messages().create(with_max_tokens(MODEL, 128_000));
+    let beta = || {
+        client.beta().messages().create(
+            beta::MessageCreateParams::builder()
+                .model(MODEL)
+                .messages([])
+                .max_tokens(128_000)
+                .build(),
+        )
+    };
+    let limit = Client::DEFAULT_TIMEOUT;
+    sent(&mock, stable().end_to_end_timeout(limit)).await;
+    sent(&mock, beta().end_to_end_timeout(limit)).await;
+    for (row, timeout) in [
+        ("longer than default", Some(limit + Duration::from_secs(1))),
+        ("disabled", None),
+        ("unlimited", Some(Duration::MAX)),
+    ] {
+        assert_streaming_required(stable().end_to_end_timeout(timeout).await, row);
+        assert_streaming_required(beta().end_to_end_timeout(timeout).await, row);
+    }
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn a_long_request_whose_body_asks_for_a_stream_is_sent() {
     let (client, mock) = client();
     let long = |stream| {

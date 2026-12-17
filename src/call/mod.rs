@@ -152,17 +152,20 @@ impl<T> Call<T> {
     /// Sets a time limit that includes all attempts, retry delays and reading the response body,
     /// even if the call returns a stream or uses [`raw`](Self::raw).
     /// Overrides [`ClientBuilder::end_to_end_timeout`](crate::ClientBuilder::end_to_end_timeout).
-    /// `None` disables the limit.
+    /// `None` or [`Duration::MAX`] disables the limit.
     ///
     /// Unlike [`total_timeout`](Self::total_timeout), this limit remains in effect after the
     /// response headers arrive. It is not reset by new data, and time spent without polling the
     /// response counts towards the limit. A stream that is not polled cannot report the timeout
-    /// or drop its body until it is polled again.
+    /// or drop its body until it is polled again. Synchronous work inside a poll cannot be
+    /// interrupted by the timeout.
     ///
     /// The other timeouts still apply. If this limit expires while reading a successful response
     /// body, the stream ends with a timeout error containing the request ID, if present. The
     /// request is not retried. For an accumulated message, use
     /// [`message_so_far`](crate::streaming::MessageStream::message_so_far) to recover its content.
+    /// A finite limit no longer than [`Client::DEFAULT_TIMEOUT`](crate::Client::DEFAULT_TIMEOUT)
+    /// also allows a long message request without streaming, like `total_timeout`.
     pub fn end_to_end_timeout(self, timeout: impl Into<Option<Duration>>) -> Self {
         self.map_options(|options| options.end_to_end_timeout(timeout))
     }

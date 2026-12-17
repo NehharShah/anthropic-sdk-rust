@@ -289,3 +289,17 @@ fn a_shared_http_client_is_not_wrapped_again() {
     let shared = super::SharedHttpClient::new(http);
     assert!(shared.ptr_eq(&super::SharedHttpClient::new(shared.clone())));
 }
+
+#[cfg(feature = "rt-tokio")]
+#[tokio::test(start_paused = true)]
+async fn an_end_to_end_timer_starts_with_the_remaining_budget() {
+    use super::EndToEndDeadline;
+
+    let sleep = SharedAsyncSleep::new(sleep_fn(tokio::time::sleep));
+    let mut deadline = EndToEndDeadline::new(&sleep, LIMIT);
+    let start = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_millis(400)).await;
+    let result = deadline.race(std::future::pending::<()>()).await;
+    assert!(result.is_err());
+    assert_eq!(start.elapsed(), LIMIT);
+}
