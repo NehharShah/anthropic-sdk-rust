@@ -233,6 +233,13 @@ impl Lines {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Bytes, CallError>>> {
         loop {
+            if let Some(error) = bytes.end_to_end_error(cx) {
+                *self = Self {
+                    has_ended: true,
+                    ..Self::default()
+                };
+                return Poll::Ready(Some(Err(error)));
+            }
             let line = self.next(bytes.is_terminated());
             let length = line.as_ref().map_or(self.buffer.len(), Bytes::len);
             let is_too_large = length > bytes.max_event_bytes;

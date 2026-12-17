@@ -114,7 +114,7 @@ mod tokio_sleep;
 
 pub use body::Body;
 pub(crate) use deadline::{
-    Deadline, DeadlinePassed, body_within, grace, wakes_late, with_deadline,
+    Deadline, DeadlinePassed, EndToEndDeadline, body_within, grace, wakes_late, with_deadline,
 };
 pub use error::{TransportError, TransportErrorKind};
 #[cfg(all(feature = "reqwest", target_family = "wasm", target_os = "unknown"))]

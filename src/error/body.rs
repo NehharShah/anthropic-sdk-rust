@@ -11,7 +11,7 @@ use super::{
 #[error(transparent)]
 #[non_exhaustive]
 pub enum BodyError {
-    /// No data arrived in time.
+    /// A read or end-to-end timeout elapsed.
     Timeout(#[from] TimeoutError),
     /// The connection was lost before the body was complete, or the stream that the body is made
     /// from failed.

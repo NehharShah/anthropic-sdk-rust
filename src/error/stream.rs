@@ -13,7 +13,7 @@ use super::{
 pub enum StreamError {
     /// The API sent an error inside the response, such as an error event in a stream.
     Event(#[from] ErrorEvent),
-    /// No data arrived in time.
+    /// A read or end-to-end timeout elapsed.
     Timeout(#[from] TimeoutError),
     /// The connection was lost before the response was complete.
     Connection(#[from] ConnectionError),

@@ -19,7 +19,7 @@ use crate::{
     error::{BodyError, CallError, DecodeError, Sent},
     telemetry::CallSpan,
     time::Instant,
-    transport::{Body, BoxError, BoxFuture, SharedAsyncSleep, grace, wakes_late},
+    transport::{Body, BoxError, BoxFuture, EndToEndDeadline, SharedAsyncSleep, grace, wakes_late},
 };
 
 /// A stream of the chunks of a response body. Dropping it cancels the request.
@@ -235,7 +235,19 @@ impl ByteStream {
         self.chunks = BodyChunks {
             body: None,
             timeout: None,
+            end_to_end: None,
         };
+    }
+
+    /// Checks the deadline before a wrapper yields data it already buffered.
+    pub(super) fn end_to_end_error(&mut self, cx: &mut Context<'_>) -> Option<CallError> {
+        let Poll::Ready(limit) = self.chunks.end_to_end.as_mut()?.poll(cx) else {
+            return None;
+        };
+        let error = self.body_error(|host| CallError::end_to_end_timeout(host, limit));
+        self.close();
+        self.span.fail(&error);
+        Some(error)
     }
 
     pub(super) fn sent(&self) -> Sent {
@@ -311,15 +323,17 @@ pub(super) fn capacity_for(declared: Option<u64>, received: usize) -> usize {
         .max(received)
 }
 
-/// A response body with a read timeout. It ends after an error.
+/// A response body with timeouts. It ends after an error.
 pub(crate) struct BodyChunks {
     body: Option<Body>,
     timeout: Option<ReadTimeout>,
+    end_to_end: Option<Box<EndToEndDeadline>>,
 }
 
 pub(crate) enum ChunkError {
     Io(BoxError),
     ReadTimeout(Duration),
+    EndToEndTimeout(Duration),
 }
 
 impl ChunkError {
@@ -327,6 +341,7 @@ impl ChunkError {
         match self {
             Self::Io(error) => CallError::from_body(host, error),
             Self::ReadTimeout(limit) => CallError::read_timeout(host, limit),
+            Self::EndToEndTimeout(limit) => CallError::end_to_end_timeout(host, limit),
         }
     }
 }
@@ -336,6 +351,7 @@ impl BodyChunks {
         Self {
             body: Some(body),
             timeout: None,
+            end_to_end: None,
         }
     }
 
@@ -350,7 +366,12 @@ impl BodyChunks {
         Self {
             body: Some(body),
             timeout: Some(timeout),
+            end_to_end: None,
         }
+    }
+
+    pub(crate) fn set_end_to_end_deadline(&mut self, deadline: Option<Box<EndToEndDeadline>>) {
+        self.end_to_end = deadline;
     }
 
     /// Reads the first MiB, which is all that is kept of an error response. Returns `None` if
@@ -373,11 +394,20 @@ impl Stream for BodyChunks {
     type Item = Result<Bytes, ChunkError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let Self { body, timeout } = &mut *self;
+        let Self {
+            body,
+            timeout,
+            end_to_end,
+        } = &mut *self;
         let last = loop {
             let Some(open) = body else {
                 return Poll::Ready(None);
             };
+            if let Some(deadline) = end_to_end
+                && let Poll::Ready(limit) = deadline.poll(cx)
+            {
+                break Some(Err(ChunkError::EndToEndTimeout(limit)));
+            }
             match http_body::Body::poll_frame(Pin::new(open), cx) {
                 Poll::Ready(Some(Ok(frame))) => {
                     if let Some(timeout) = timeout {
@@ -401,6 +431,7 @@ impl Stream for BodyChunks {
         };
         *body = None;
         *timeout = None;
+        *end_to_end = None;
         Poll::Ready(last)
     }
 }
@@ -473,6 +504,11 @@ impl tokio::io::AsyncRead for AsyncReader {
 impl tokio::io::AsyncBufRead for AsyncReader {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<&[u8]>> {
         let this = self.get_mut();
+        if let Some(error) = this.stream.end_to_end_error(cx) {
+            this.chunk = Bytes::new();
+            this.failed = true;
+            return Poll::Ready(Err(error.in_body().into()));
+        }
         while this.chunk.is_empty() {
             match ready!(this.stream.poll_next_unpin(cx)) {
                 Some(chunk) => this.chunk = chunk.inspect_err(|_| this.failed = true)?,

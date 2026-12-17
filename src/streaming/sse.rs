@@ -292,6 +292,9 @@ impl Frames {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Bytes, CallError>>> {
         let last = loop {
+            if let Some(error) = bytes.end_to_end_error(cx) {
+                break Some(error);
+            }
             match self.next(bytes.is_terminated()) {
                 Some(frame) if size(&frame) > bytes.max_event_bytes => {
                     break Some(too_large(bytes));

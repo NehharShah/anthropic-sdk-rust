@@ -58,6 +58,7 @@ impl fmt::Display for TimeoutError {
             )?,
             Limit::Attempt(limit) => write!(f, " after {limit:?}")?,
             Limit::Total(limit) => write!(f, " after {limit:?} in total")?,
+            Limit::EndToEnd(limit) => write!(f, " after {limit:?} (end_to_end_timeout)")?,
             Limit::Read(limit) => write!(
                 f,
                 ": no data received for {limit:?} (raise read_timeout on the client or the call to wait longer)"
@@ -166,6 +167,7 @@ enum Limit {
     Connect(Option<Duration>),
     Attempt(Duration),
     Total(Duration),
+    EndToEnd(Duration),
     Read(Duration),
 }
 
@@ -259,6 +261,10 @@ impl CallError {
 
     pub(crate) fn total_timeout(host: &str, limit: Duration) -> Self {
         Self::timeout(host, Limit::Total(limit), None)
+    }
+
+    pub(crate) fn end_to_end_timeout(host: &str, limit: Duration) -> Self {
+        Self::timeout(host, Limit::EndToEnd(limit), None)
     }
 
     pub(crate) fn read_timeout(host: &str, limit: Duration) -> Self {

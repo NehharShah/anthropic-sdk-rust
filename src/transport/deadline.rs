@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    task::{Poll, ready},
+    pin::Pin,
+    task::{Context, Poll, ready},
     time::Duration,
 };
 
 use futures_util::{FutureExt, StreamExt, stream};
+use sync_wrapper::SyncFuture;
 
 use super::{AsyncSleep, Body, BoxError, BoxFuture, SharedAsyncSleep};
 use crate::time::Instant;
@@ -69,6 +71,46 @@ impl Deadline {
                 }
             }
             Poll::Ready(Err(DeadlinePassed))
+        })
+        .await
+    }
+}
+
+/// A deadline whose single timer is carried from the request to its response body.
+/// Unlike the per-attempt and read timeouts, it never gives extra time to an unpolled future.
+pub(crate) struct EndToEndDeadline {
+    started: Instant,
+    limit: Duration,
+    timer: SyncFuture<BoxFuture<'static, ()>>,
+}
+
+impl EndToEndDeadline {
+    pub(crate) fn new(sleep: &SharedAsyncSleep, limit: Duration) -> Self {
+        let sleep = sleep.clone();
+        Self {
+            started: Instant::now(),
+            limit,
+            timer: SyncFuture::new(Box::pin(async move { sleep.sleep(limit).await })),
+        }
+    }
+
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Duration> {
+        if self.started.elapsed() >= self.limit {
+            return Poll::Ready(self.limit);
+        }
+        Pin::new(&mut self.timer).poll(cx).map(|()| self.limit)
+    }
+
+    pub(crate) async fn race<T>(
+        &mut self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, DeadlinePassed> {
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            if self.poll(cx).is_ready() {
+                return Poll::Ready(Err(DeadlinePassed));
+            }
+            work.as_mut().poll(cx).map(Ok)
         })
         .await
     }

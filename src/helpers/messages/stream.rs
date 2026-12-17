@@ -38,7 +38,8 @@ impl<E: MessageEvent> Call<EventStream<E>> {
     ///
     /// For a long reply, prefer this to `create`, even if you need only the whole message. The call's
     /// [`timeout`](Call::timeout) covers only the wait for the response headers. After that, the
-    /// [`read_timeout`](Call::read_timeout) limits each wait for data.
+    /// [`read_timeout`](Call::read_timeout) limits each wait for data. To limit the whole reply,
+    /// including streaming, use [`end_to_end_timeout`](Call::end_to_end_timeout).
     #[doc(alias = "stream")]
     pub fn accumulate(self) -> Call<MessageStream<E>> {
         self.header("x-stainless-helper-method", "stream")

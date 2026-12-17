@@ -10,6 +10,7 @@ use anthropic::{
 };
 use futures_util::StreamExt;
 use serde_json::json;
+use std::time::Duration;
 
 use crate::messages::support::*;
 
@@ -126,4 +127,73 @@ async fn a_message_with_a_missing_block_is_an_error() {
     let error = error.unwrap_err();
     let error = error.downcast_ref::<AccumulateError>();
     assert_eq!(error, Some(&AccumulateError::OutOfOrder));
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_to_end_timeout_keeps_the_accumulated_message_despite_heartbeats() {
+    let mock = MockHttpClient::new();
+    let client = anthropic::Client::builder()
+        .api_key("test-key")
+        .http_client(mock.clone())
+        .async_sleep(anthropic::transport::sleep_fn(tokio::time::sleep))
+        .build()
+        .unwrap();
+    for beta in [false, true] {
+        let messages = futures_util::stream::iter([frames(&hello()[..3])])
+            .chain(futures_util::stream::repeat(frame(
+                &json!({"type": "ping"}),
+            )))
+            .then(|data| async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Ok::<_, std::io::Error>(data)
+            });
+        mock.push_response(event_stream(Body::from_stream(messages)));
+        let limit = Duration::from_millis(20);
+        let read = Duration::from_millis(10);
+        let error = if beta {
+            let mut stream = client
+                .beta()
+                .messages()
+                .create_stream(beta_params())
+                .end_to_end_timeout(limit)
+                .read_timeout(read)
+                .accumulate()
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                stream.try_next().await.unwrap().unwrap();
+            }
+            let error = stream.try_next().await.unwrap_err();
+            assert_eq!(stream.message_so_far().unwrap().text(), "Hello");
+            assert!(matches!(
+                stream.final_message().await,
+                Err(StreamError::Timeout(_))
+            ));
+            error
+        } else {
+            let mut stream = client
+                .messages()
+                .create_stream(params())
+                .end_to_end_timeout(limit)
+                .read_timeout(read)
+                .accumulate()
+                .await
+                .unwrap();
+            for _ in 0..3 {
+                stream.try_next().await.unwrap().unwrap();
+            }
+            let error = stream.try_next().await.unwrap_err();
+            assert_eq!(stream.message_so_far().unwrap().text(), "Hello");
+            assert!(matches!(
+                stream.final_message().await,
+                Err(StreamError::Timeout(_))
+            ));
+            error
+        };
+        assert!(
+            matches!(&error, StreamError::Timeout(error) if error.request_id() == Some("req_1"))
+        );
+        assert!(error.to_string().contains("end_to_end_timeout"), "{error}");
+    }
+    assert_eq!(mock.requests().len(), 2);
 }

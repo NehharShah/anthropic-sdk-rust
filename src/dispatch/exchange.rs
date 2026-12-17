@@ -26,7 +26,9 @@ use crate::{
         log::{CallLog, Retry},
     },
     time::Instant,
-    transport::{AsyncSleep, AttemptOptions, Body, Deadline, DeadlinePassed, with_deadline},
+    transport::{
+        AsyncSleep, AttemptOptions, Body, Deadline, DeadlinePassed, EndToEndDeadline, with_deadline,
+    },
 };
 
 /// Returns `false` for `Duration::MAX`, which means no limit.
@@ -130,13 +132,19 @@ impl Client {
             return Err(error);
         }
         let observer = self.observe(&parts)?;
+        let mut end_to_end = parts
+            .options
+            .end_to_end_timeout
+            .filter(is_finite)
+            .map(|limit| Box::new(EndToEndDeadline::new(&self.inner.sleep, limit)));
         let Success {
             mut head,
-            body,
+            mut body,
             target,
             retries_taken,
         } = {
-            let attempts = pin!(self.run_with_total_timeout(&mut parts, &observer));
+            let attempts =
+                pin!(self.run_with_total_timeout(&mut parts, &observer, end_to_end.as_deref_mut()));
             let mut result = observer.span.in_scope(attempts).await;
             // A middleware may have built the error.
             if let Err(error) = &mut result
@@ -150,6 +158,9 @@ impl Client {
             })?
         };
         observer.span.returned();
+        if let ReplyBody::Streaming(chunks) = &mut body {
+            chunks.set_end_to_end_deadline(end_to_end);
+        }
         if parts.options.lenient_responses == Some(true) {
             head.extensions.insert(crate::call::LenientResponse);
         }
@@ -175,24 +186,40 @@ impl Client {
         &self,
         parts: &mut RequestParts,
         observer: &Observer,
+        end_to_end: Option<&mut EndToEndDeadline>,
     ) -> Result<Success, CallError> {
         let total_timeout = parts.options.total_timeout.filter(is_finite);
+        let end_to_end_timeout = parts.options.end_to_end_timeout.filter(is_finite);
+        let timeout = total_timeout.into_iter().chain(end_to_end_timeout).min();
         let body = parts.take_body().map(PreparedBody::new).transpose()?;
         let may_retry =
             !parts.non_idempotent && body.as_ref().is_none_or(PreparedBody::is_replayable);
         let mut partial = None;
-        let Some(limit) = total_timeout else {
+        let Some(limit) = timeout else {
             return self
                 .run_attempts(parts, body, None, &mut partial, observer)
                 .await;
         };
         let result = {
-            let attempts =
-                pin!(self.run_attempts(parts, body, total_timeout, &mut partial, observer));
-            with_deadline(attempts, &self.inner.sleep, limit).await
+            let attempts = pin!(self.run_attempts(parts, body, timeout, &mut partial, observer));
+            match end_to_end {
+                Some(deadline) if end_to_end_timeout == Some(limit) => {
+                    deadline.race(attempts).await
+                }
+                Some(deadline) => deadline
+                    .race(with_deadline(attempts, &self.inner.sleep, limit))
+                    .await
+                    .flatten(),
+                None => with_deadline(attempts, &self.inner.sleep, limit).await,
+            }
         };
         result.unwrap_or_else(|DeadlinePassed| {
-            let timeout = CallError::total_timeout(&self.host(), limit).retryable_if(may_retry);
+            let timeout = if end_to_end_timeout == Some(limit) {
+                CallError::end_to_end_timeout(&self.host(), limit)
+            } else {
+                CallError::total_timeout(&self.host(), limit)
+            }
+            .retryable_if(may_retry);
             Err(match partial {
                 Some(PartialResponse::Success(headers)) => body_error_context(&headers)(timeout),
                 Some(PartialResponse::ErrorStatus(error)) => error,
@@ -504,10 +531,14 @@ fn read_timeout(parts: &RequestParts) -> Duration {
     options.read_timeout.or(options.timeout).unwrap_or(default)
 }
 
-/// Returns the per-attempt timeout if the caller set one, or else the total timeout if it is not
-/// longer than `Client::DEFAULT_TIMEOUT`, or else `None`.
+/// Returns the per-attempt timeout if the caller set one, or else the shorter of the total and
+/// end-to-end timeouts, if it is not longer than `Client::DEFAULT_TIMEOUT`.
 pub(super) fn chosen_timeout(options: &RequestOptions) -> Option<Duration> {
-    let total = options.total_timeout;
+    let total = options
+        .total_timeout
+        .into_iter()
+        .chain(options.end_to_end_timeout)
+        .min();
     options
         .timeout
         .or(total.filter(|total| *total <= Client::DEFAULT_TIMEOUT))

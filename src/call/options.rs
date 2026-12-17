@@ -36,6 +36,7 @@ pub struct RequestOptions {
     pub(crate) query: Vec<(String, Option<String>)>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) total_timeout: Option<Duration>,
+    pub(crate) end_to_end_timeout: Option<Duration>,
     pub(crate) read_timeout: Option<Duration>,
     pub(crate) max_retries: Option<u32>,
     pub(crate) max_redirects: Option<u32>,
@@ -60,6 +61,13 @@ impl RequestOptions {
     /// Sets the timeout of the whole call. See [`Call::total_timeout`](super::Call::total_timeout).
     pub fn total_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
         self.total_timeout = Some(timeout.into().unwrap_or(Duration::MAX));
+        self
+    }
+
+    /// Sets the timeout of the whole call and its response body. See
+    /// [`Call::end_to_end_timeout`](super::Call::end_to_end_timeout).
+    pub fn end_to_end_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.end_to_end_timeout = Some(timeout.into().unwrap_or(Duration::MAX));
         self
     }
 
@@ -192,6 +200,7 @@ impl RequestOptions {
             query,
             timeout,
             total_timeout,
+            end_to_end_timeout,
             read_timeout,
             max_retries,
             max_redirects,
@@ -213,6 +222,7 @@ impl RequestOptions {
         self.invalid_header = invalid_header.or(self.invalid_header);
         self.timeout = timeout.or(self.timeout);
         self.total_timeout = total_timeout.or(self.total_timeout);
+        self.end_to_end_timeout = end_to_end_timeout.or(self.end_to_end_timeout);
         self.read_timeout = read_timeout.or(self.read_timeout);
         self.max_retries = max_retries.or(self.max_retries);
         self.max_redirects = max_redirects.or(self.max_redirects);
@@ -245,6 +255,7 @@ impl fmt::Debug for RequestOptions {
             .field("query", &overrides_redacted(&self.query))
             .field("timeout", &self.timeout.map(Limit))
             .field("total_timeout", &self.total_timeout.map(Limit))
+            .field("end_to_end_timeout", &self.end_to_end_timeout.map(Limit))
             .field("read_timeout", &self.read_timeout.map(Limit))
             .field("max_retries", &self.max_retries)
             .field("max_redirects", &self.max_redirects)

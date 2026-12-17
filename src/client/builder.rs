@@ -176,6 +176,14 @@ impl<P: Platform> Builder<P> {
         self
     }
 
+    /// Sets a timeout of the whole call, including retries, retry delays, and reading the
+    /// response body even for a streamed or raw response. The default is `None`, which means no
+    /// limit. See [`Call::end_to_end_timeout`](crate::Call::end_to_end_timeout).
+    pub fn end_to_end_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
+        self.config.options = self.config.options.end_to_end_timeout(timeout);
+        self
+    }
+
     /// Sets the timeout of a whole call, including retries and the delays between them. The default
     /// is `None`, which means no limit. See [`Call::total_timeout`](crate::Call::total_timeout).
     pub fn total_timeout(mut self, timeout: impl Into<Option<Duration>>) -> Self {
